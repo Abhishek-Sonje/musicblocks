@@ -89,6 +89,9 @@ describe("Utility Functions (logic-only)", () => {
         global.DEFAULTDRUM = "kick drum";
         const musicutils = require("../musicutils");
         Object.assign(global, musicutils);
+        const { EQUIVALENTFLATS, EQUIVALENTSHARPS } = require("../musicutils-constants");
+        global.EQUIVALENTFLATS = EQUIVALENTFLATS;
+        global.EQUIVALENTSHARPS = EQUIVALENTSHARPS;
 
         const utils = require("../utils");
         Object.assign(global, utils);
@@ -600,6 +603,163 @@ describe("Utility Functions (logic-only)", () => {
             }
         });
 
+        // The Tone mock turns every gain into the same dB, so these tests use the real formula.
+        const withRealDb = async run => {
+            const mockGainToDb = Tone.gainToDb;
+            Tone.gainToDb = gain => 20 * Math.log10(gain);
+            try {
+                await run();
+            } finally {
+                Tone.gainToDb = mockGainToDb;
+            }
+        };
+        // The dB a player ends up at: its last ramp, or where it started if nothing changed it.
+        const playerDb = player => {
+            const ramps = player.volume.linearRampToValueAtTime.mock.calls;
+            return ramps.length > 0 ? ramps[ramps.length - 1][0] : player.volume.value;
+        };
+
+        test.each([0, 25, 100])(
+            "applies volume %i set while a disposed drum was not loaded yet when it loads again",
+            volume =>
+                withRealDb(async () => {
+                    if (!instruments[turtle]) {
+                        instruments[turtle] = {};
+                    }
+
+                    await loadSynth(turtle, "snare drum");
+                    Synth.disposeAllInstruments();
+                    createDefaultSynth(turtle);
+
+                    // A volume clamp sets the drum's volume before its first note in the new run.
+                    Synth.setVolume(turtle, "snare drum", volume);
+                    await loadSynth(turtle, "snare drum");
+
+                    expect(playerDb(instruments[turtle]["snare drum"])).toBeCloseTo(
+                        Synth.calculateInstrumentVolumeDb("snare drum", volume)
+                    );
+                })
+        );
+
+        test("gives the volume to both of two loads of the same drum that overlap", () =>
+            withRealDb(async () => {
+                if (!instruments[turtle]) {
+                    instruments[turtle] = {};
+                }
+
+                await loadSynth(turtle, "snare drum");
+                Synth.disposeAllInstruments();
+                createDefaultSynth(turtle);
+
+                Synth.setVolume(turtle, "snare drum", 25);
+                // Two snare notes start before the sample has loaded.
+                await Promise.all([
+                    loadSynth(turtle, "snare drum"),
+                    loadSynth(turtle, "snare drum")
+                ]);
+
+                expect(playerDb(instruments[turtle]["snare drum"])).toBeCloseTo(
+                    Synth.calculateInstrumentVolumeDb("snare drum", 25)
+                );
+            }));
+
+        test("still applies the volume when the drum loads again after a failed load", () =>
+            withRealDb(async () => {
+                if (!instruments[turtle]) {
+                    instruments[turtle] = {};
+                }
+
+                await loadSynth(turtle, "snare drum");
+                Synth.disposeAllInstruments();
+                createDefaultSynth(turtle);
+
+                Synth.setVolume(turtle, "snare drum", 25);
+                const createSynthSpy = jest
+                    .spyOn(Synth, "createSynth")
+                    .mockRejectedValueOnce(new Error("load failed"));
+                try {
+                    await expect(loadSynth(turtle, "snare drum")).rejects.toThrow("load failed");
+                } finally {
+                    createSynthSpy.mockRestore();
+                }
+
+                await loadSynth(turtle, "snare drum");
+                expect(playerDb(instruments[turtle]["snare drum"])).toBeCloseTo(
+                    Synth.calculateInstrumentVolumeDb("snare drum", 25)
+                );
+            }));
+
+        test("does not carry a volume set for an unloaded drum past disposeAllInstruments", () =>
+            withRealDb(async () => {
+                if (!instruments[turtle]) {
+                    instruments[turtle] = {};
+                }
+
+                await loadSynth(turtle, "snare drum");
+                Synth.disposeAllInstruments();
+                Synth.setVolume(turtle, "snare drum", 25);
+                Synth.disposeAllInstruments();
+                createDefaultSynth(turtle);
+
+                await loadSynth(turtle, "snare drum");
+                const masterVolume = Singer.masterVolume[Singer.masterVolume.length - 1];
+                expect(masterVolume).not.toBe(25);
+                expect(playerDb(instruments[turtle]["snare drum"])).toBeCloseTo(
+                    Synth.calculateInstrumentVolumeDb("snare drum", masterVolume)
+                );
+            }));
+
+        test("takes the master volume after it replaces a volume asked for the drum", () =>
+            withRealDb(async () => {
+                if (!instruments[turtle]) {
+                    instruments[turtle] = {};
+                }
+
+                Synth.disposeAllInstruments();
+                createDefaultSynth(turtle);
+                const savedLength = Singer.masterVolume.length;
+                try {
+                    // A relative volume clamp ends and puts the drum back to 25.
+                    Synth.setVolume(turtle, "snare drum", 25);
+                    // Then the project sets the master volume to 50, which every instrument takes.
+                    Singer.masterVolume.push(50);
+                    Synth.clearRequestedVolumes();
+                    await loadSynth(turtle, "snare drum");
+
+                    expect(playerDb(instruments[turtle]["snare drum"])).toBeCloseTo(
+                        Synth.calculateInstrumentVolumeDb("snare drum", 50)
+                    );
+                } finally {
+                    Singer.masterVolume.length = savedLength;
+                }
+            }));
+
+        test("follows a new master volume when the drum loads again with no volume asked for it", () =>
+            withRealDb(async () => {
+                if (!instruments[turtle]) {
+                    instruments[turtle] = {};
+                }
+
+                // Start from a fresh run with nothing remembered for the drum.
+                Synth.disposeAllInstruments();
+                createDefaultSynth(turtle);
+                const savedLength = Singer.masterVolume.length;
+                Singer.masterVolume.push(25);
+                try {
+                    // The first load takes the master volume as its default.
+                    await loadSynth(turtle, "snare drum");
+                    // The master volume changes and the drum is selected again in the same run.
+                    Singer.masterVolume.push(50);
+                    await loadSynth(turtle, "snare drum");
+
+                    expect(playerDb(instruments[turtle]["snare drum"])).toBeCloseTo(
+                        Synth.calculateInstrumentVolumeDb("snare drum", 50)
+                    );
+                } finally {
+                    Singer.masterVolume.length = savedLength;
+                }
+            }));
+
         test("should keep playing even if the reloaded drum's buffer fails to decode (#7996)", async () => {
             if (!instruments[turtle]) {
                 instruments[turtle] = {}; // Initialize instruments for the turtle
@@ -1030,6 +1190,26 @@ describe("Utility Functions (logic-only)", () => {
                 4,
                 expect.any(Number)
             );
+        });
+
+        test("keeps the volume for a drum that is not loaded and leaves the synth alone", async () => {
+            const savedSynth = instruments.turtle1["electronic synth"];
+            const electronicSynth = new Tone.Sampler();
+            instruments.turtle1["electronic synth"] = electronicSynth;
+            delete instruments.turtle1["snare drum"];
+            const applySpy = jest.spyOn(Synth, "_applyVolume");
+            try {
+                // A crescendo reaches the snare after Stop, before its sample loads again.
+                rampTo("turtle1", "snare drum", 50, 60, 2);
+                expect(electronicSynth.volume.linearRampToValueAtTime).not.toHaveBeenCalled();
+
+                applySpy.mockClear();
+                await Synth.loadSynth("turtle1", "snare drum");
+                expect(applySpy).toHaveBeenCalledWith("turtle1", "snare drum", 60);
+            } finally {
+                applySpy.mockRestore();
+                instruments.turtle1["electronic synth"] = savedSynth;
+            }
         });
 
         test("should not ramp the volume for percussion instruments", () => {
@@ -1939,11 +2119,176 @@ describe("Utility Functions (logic-only)", () => {
             Synth.startingPitch = startingPitch;
         });
 
+        it("plays a sharp at the flat step of a 12-step custom temperament", () => {
+            // As the Temperament widget names an octave stretched to 2.02:1.
+            const names = ["C", "D♭", "D", "E♭", "E", "F", "G♭", "G", "A♭", "A", "B♭", "B"];
+            const stretched = { pitchNumber: 12, octaveRatio: 2.02 };
+            names.forEach((name, i) => {
+                stretched["" + i] = [Math.pow(2.02, i / 12), name, 4];
+            });
+            global.TEMPERAMENT.stretched = stretched;
+            try {
+                const gFlat = getCustomFrequency("G♭4", "stretched");
+                expect(gFlat).toBeCloseTo(261.6255653005986 * Math.pow(2.02, 6 / 12), 6);
+                expect(getCustomFrequency("F#4", "stretched")).toBe(gFlat);
+                expect(getCustomFrequency("F♯4", "stretched")).toBe(gFlat);
+                expect(getCustomFrequency("A#5", "stretched")).toBeCloseTo(
+                    getCustomFrequency("B♭4", "stretched") * 2.02,
+                    6
+                );
+            } finally {
+                delete global.TEMPERAMENT.stretched;
+            }
+        });
+
+        it("keeps a sharp and a flat apart in a temperament where they differ", () => {
+            const names = "C C♯ D♭ D D♯ E♭ E E♯ F F♯ G♭ G G♯ A♭ A A♯ B♭ B B♯".split(" ");
+            const nineteen = { pitchNumber: 19, octaveRatio: 2 };
+            names.forEach((name, i) => {
+                nineteen["" + i] = [Math.pow(2, i / 19), name, 4];
+            });
+            delete nineteen["9"]; // no F♯ step: it must not borrow G♭'s
+            global.TEMPERAMENT.nineteen = nineteen;
+            try {
+                expect(getCustomFrequency("F♯4", "nineteen")).toBe("F♯");
+                expect(getCustomFrequency("G♭4", "nineteen")).toBeCloseTo(
+                    261.6255653005986 * Math.pow(2, 10 / 19),
+                    6
+                );
+            } finally {
+                delete global.TEMPERAMENT.nineteen;
+            }
+        });
+
         it("plays a custom temperament at its own octave ratio", () => {
             const c4 = getCustomFrequency("C4", "tritave");
 
             expect(getCustomFrequency("C5", "tritave") / c4).toBeCloseTo(3, 10);
             expect(getCustomFrequency("C3", "tritave") / c4).toBeCloseTo(1 / 3, 10);
+        });
+
+        it("tunes an equal custom temperament's sharps and flats from its starting pitch", () => {
+            // Sharps and flats reach the synth through _getFrequency (only plain
+            // letter names skip it), as does Pitch in Hertz.
+            const c4 = 261.6255653005986;
+            const entry = { pitchNumber: 19, octaveRatio: 2 };
+            for (let i = 0; i < 19; i++) {
+                const pitch = frequencyToPitch(c4 * Math.pow(2, i / 19));
+                entry[i] = [Math.pow(2, i / 19), pitch[0], pitch[1]];
+            }
+            global.TEMPERAMENT["even steps"] = entry;
+            const inTemperament = Synth.inTemperament;
+            Synth.inTemperament = "even steps";
+            try {
+                const names = generateNoteNames(19);
+                const hertz = _getFrequency(
+                    names.map(name => name + "4"),
+                    false
+                );
+                names.forEach((name, i) => {
+                    expect(hertz[i]).toBeCloseTo(c4 * Math.pow(2, i / 19), 6);
+                });
+                expect(_getFrequency("A4", false)).toBeCloseTo(c4 * Math.pow(2, 14 / 19), 6);
+            } finally {
+                Synth.inTemperament = inTemperament;
+                delete global.TEMPERAMENT["even steps"];
+            }
+        });
+
+        it("plays the sharps of an equal 12-step custom temperament", () => {
+            // 12 steps store only flat names, and 12 EDO spells the sharps.
+            const c4 = 261.6255653005986;
+            const entry = { pitchNumber: 12, octaveRatio: 2 };
+            for (let i = 0; i < 12; i++) {
+                const pitch = frequencyToPitch(c4 * Math.pow(2, i / 12));
+                entry[i] = [Math.pow(2, i / 12), pitch[0], pitch[1]];
+            }
+            global.TEMPERAMENT["even steps"] = entry;
+            const inTemperament = Synth.inTemperament;
+            Synth.inTemperament = "even steps";
+            try {
+                for (const [name, step] of [
+                    ["C♯4", 1],
+                    ["F♯4", 6],
+                    ["A♯4", 10],
+                    ["B♭4", 10],
+                    ["C5", 12]
+                ]) {
+                    expect(_getFrequency(name, false)).toBeCloseTo(c4 * Math.pow(2, step / 12), 6);
+                }
+            } finally {
+                Synth.inTemperament = inTemperament;
+                delete global.TEMPERAMENT["even steps"];
+            }
+        });
+
+        it("falls back to the stored names for a name the EDO doesn't use", () => {
+            const c4 = 261.6255653005986;
+            const entry = { pitchNumber: 7, octaveRatio: 2 };
+            for (let i = 0; i < 7; i++) {
+                const pitch = frequencyToPitch(c4 * Math.pow(2, i / 7));
+                entry[i] = [Math.pow(2, i / 7), pitch[0], pitch[1]];
+            }
+            // A custom pitch name still names its own step, even one the
+            // EDO uses for another step (7 EDO's A is step 5).
+            entry[4] = [...entry[4], "A"];
+            global.TEMPERAMENT["even steps"] = entry;
+            try {
+                // 7 EDO has no E♭; the step stored under that name plays.
+                expect(getCustomFrequency("E♭4", "even steps")).toBeCloseTo(
+                    c4 * Math.pow(2, 2 / 7),
+                    6
+                );
+                expect(getCustomFrequency("A4", "even steps")).toBeCloseTo(
+                    c4 * Math.pow(2, 4 / 7),
+                    6
+                );
+            } finally {
+                delete global.TEMPERAMENT["even steps"];
+            }
+        });
+
+        it("plays every step of an equally tempered custom temperament by its EDO name", () => {
+            // What the Temperament widget stores: each step named after the
+            // nearest 12-EDO pitch (E♭ and B♭ in 7 steps; D♭, D, E, F, G♭, ...
+            // in 10). getNote spells these temperaments with generateNoteNames.
+            const define = (name, steps, startHz) => {
+                const entry = { pitchNumber: steps, octaveRatio: 2 };
+                for (let i = 0; i < steps; i++) {
+                    const pitch = frequencyToPitch(startHz * Math.pow(2, i / steps));
+                    entry[i] = [Math.pow(2, i / steps), pitch[0], pitch[1]];
+                }
+                global.TEMPERAMENT[name] = entry;
+            };
+            const c4 = 261.6255653005986;
+            try {
+                for (const steps of [5, 7, 8, 10, 11]) {
+                    define("even steps", steps, c4);
+                    const names = generateNoteNames(steps);
+                    names.forEach((name, i) => {
+                        expect(getCustomFrequency(name + "4", "even steps")).toBeCloseTo(
+                            c4 * Math.pow(2, i / steps),
+                            6
+                        );
+                    });
+                    expect(getCustomFrequency(names[steps - 1] + "3", "even steps")).toBeCloseTo(
+                        (c4 * Math.pow(2, (steps - 1) / steps)) / 2,
+                        6
+                    );
+                }
+
+                // Starting on D, the step count starts there too.
+                Synth.startingPitch = "D4";
+                const d4 = 293.6647679174076;
+                define("even steps", 7, d4);
+                expect(getCustomFrequency("D4", "even steps")).toBeCloseTo(d4, 6);
+                expect(getCustomFrequency("C5", "even steps")).toBeCloseTo(
+                    d4 * Math.pow(2, 6 / 7),
+                    6
+                );
+            } finally {
+                delete global.TEMPERAMENT["even steps"];
+            }
         });
 
         it("keeps just intonation at 2:1 when another temperament has a 3:1 octave", () => {
@@ -3347,7 +3692,7 @@ describe("Utility Functions (logic-only)", () => {
             const mockSynth = createMockSynth();
             instruments[routeTurtle] = { "cow bell": mockSynth };
             const createSpy = jest.spyOn(Synth, "createSynth").mockResolvedValue();
-            const volumeSpy = jest.spyOn(Synth, "setVolume").mockImplementation(() => {});
+            const volumeSpy = jest.spyOn(Synth, "_applyVolume").mockImplementation(() => {});
 
             try {
                 await Synth.loadSynth(routeTurtle, "cow bell");
@@ -3365,7 +3710,7 @@ describe("Utility Functions (logic-only)", () => {
             Synth.routeInstrument(mockSynth, panner);
             mockSynth.connect.mockClear();
             const createSpy = jest.spyOn(Synth, "createSynth").mockResolvedValue();
-            const volumeSpy = jest.spyOn(Synth, "setVolume").mockImplementation(() => {});
+            const volumeSpy = jest.spyOn(Synth, "_applyVolume").mockImplementation(() => {});
 
             try {
                 await Synth.loadSynth(routeTurtle, "guitar");
@@ -5423,6 +5768,55 @@ describe("Use-after-dispose race in Synth.trigger async path", () => {
             expect(global.instrumentsFilters["turtleTest"]).toEqual({});
             expect(global.instrumentsEffects["turtleTest"]).toEqual({});
             expect(synth.analyser).toBeNull();
+        });
+
+        test("disposeOwnedInstruments releases only instruments created by that Synth instance", () => {
+            const projectSynth = new SynthClass();
+            const legoSynth = new SynthClass();
+
+            global.instruments["turtleOther"] = global.instruments["turtleOther"] || {};
+            projectSynth.createSynth(0, "myProjectCustom", "poly", null);
+            projectSynth.createSynth("turtleOther", "otherTurtleSynth", "poly", null);
+            const projectCustomNode = global.instruments[0]["myProjectCustom"];
+            const otherTurtleNode = global.instruments["turtleOther"]["otherTurtleSynth"];
+
+            legoSynth.createSynth(0, "electronic synth", "poly", null);
+            const legoNode = global.instruments[0]["electronic synth"];
+            const legoDisposeSpy = jest.spyOn(legoNode, "dispose");
+            const projectDisposeSpy = jest.spyOn(projectCustomNode, "dispose");
+            const otherDisposeSpy = jest.spyOn(otherTurtleNode, "dispose");
+
+            legoSynth.disposeOwnedInstruments();
+
+            expect(legoDisposeSpy).toHaveBeenCalledTimes(1);
+            expect(global.instruments[0]["electronic synth"]).toBeUndefined();
+            expect(projectDisposeSpy).not.toHaveBeenCalled();
+            expect(otherDisposeSpy).not.toHaveBeenCalled();
+            expect(global.instruments[0]["myProjectCustom"]).toBe(projectCustomNode);
+            expect(global.instruments["turtleOther"]["otherTurtleSynth"]).toBe(otherTurtleNode);
+
+            projectSynth.disposeAllInstruments();
+            delete global.instruments["turtleOther"];
+        });
+
+        test("disposeOwnedInstruments does not delete shared entries later replaced by another Synth", () => {
+            const projectSynth = new SynthClass();
+            const legoSynth = new SynthClass();
+
+            legoSynth.createSynth(0, "electronic synth", "poly", null);
+            const oldLegoNode = global.instruments[0]["electronic synth"];
+            const oldDisposeSpy = jest.spyOn(oldLegoNode, "dispose");
+
+            projectSynth.createSynth(0, "electronic synth", "poly", null);
+            const newerProjectNode = global.instruments[0]["electronic synth"];
+            expect(newerProjectNode).not.toBe(oldLegoNode);
+
+            legoSynth.disposeOwnedInstruments();
+
+            expect(global.instruments[0]["electronic synth"]).toBe(newerProjectNode);
+            expect(oldDisposeSpy).toHaveBeenCalled();
+
+            projectSynth.disposeAllInstruments();
         });
     });
 

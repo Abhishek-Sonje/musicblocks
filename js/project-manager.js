@@ -35,6 +35,23 @@
 
 /* exported setupProjectManager, ProjectManager */
 
+/**
+ * Whether an ABCJS tune holds at least one note or rest to import.
+ * A tune with only headers (or nothing at all) would create no blocks.
+ * @param {object} tune - A tune from ABCJS.parseOnly().
+ * @returns {boolean}
+ */
+const _hasPlayableAbcNotes = tune =>
+    Boolean(
+        tune?.lines?.some(line =>
+            line.staff?.some(staff =>
+                staff.voices?.some(
+                    voice => Array.isArray(voice) && voice.some(el => el.el_type === "note")
+                )
+            )
+        )
+    );
+
 const _STANDARD_DURATIONS = [
     { value: "1/1", duration: 1 },
     { value: "1/2", duration: 0.5 },
@@ -75,6 +92,30 @@ const _KNOWN_URL_PARAMS = new Set([
 // How long startup will wait on the document named by "inurl" before giving
 // up on it and loading the project without an initial argument.
 const _ENV_ARG_TIMEOUT = 10000;
+
+// The git menu reads these keys through gitStorage. Use that helper when the
+// page has it, so a quota error cannot leave the menu on a different repo.
+function _writeGitKey(storage, key, value) {
+    const shared = typeof window !== "undefined" ? window.gitStorage : undefined;
+    if (shared && typeof shared.setItem === "function") {
+        shared.setItem(key, value);
+        return;
+    }
+    storage[key] = value;
+}
+
+function _removeGitKey(storage, key) {
+    const shared = typeof window !== "undefined" ? window.gitStorage : undefined;
+    if (shared && typeof shared.removeItem === "function") {
+        shared.removeItem(key);
+        return;
+    }
+    if (storage && typeof storage.removeItem === "function") {
+        storage.removeItem(key);
+    } else if (storage) {
+        delete storage[key];
+    }
+}
 
 const MAX_MXL_ARCHIVE_SIZE = 20 * 1024 * 1024;
 const _MAX_MXL_SCORE_SIZE = 20 * 1024 * 1024;
@@ -345,6 +386,10 @@ class ProjectManager {
             }
         };
 
+        if (this._loadAnimationIntervalId !== null) {
+            clearInterval(this._loadAnimationIntervalId);
+        }
+
         this._loadAnimationIntervalId = setInterval(changeText, 2000);
     }
 
@@ -360,8 +405,20 @@ class ProjectManager {
     }
 
     showContents() {
-        clearInterval(window.intervalId);
-        document.getElementById("loadingText").textContent = _("Loading Complete!");
+        if (typeof window !== "undefined") {
+            if (typeof window.stopSplashLoadingText === "function") {
+                window.stopSplashLoadingText();
+            } else {
+                clearTimeout(window.splashTimeoutId);
+                window.splashTimeoutId = undefined;
+                clearInterval(window.intervalId);
+                window.intervalId = undefined;
+            }
+        }
+        const loadingText = document.getElementById("loadingText");
+        if (loadingText) {
+            loadingText.textContent = _("Loading Complete!");
+        }
 
         setTimeout(() => {
             const loadingText = document.getElementById("loadingText");
@@ -507,11 +564,11 @@ class ProjectManager {
                 const repoData =
                     that.planet.getCurrentGitRepoData && that.planet.getCurrentGitRepoData();
                 if (repoData && repoData.repoName) {
-                    that.storage.mbGitRepoName = repoData.repoName;
-                    that.storage.mbGitHashedKey = repoData.hashedKey || "";
-                    that.storage.mbGitCurrentProjectId = repoData.projectId || "";
+                    _writeGitKey(that.storage, "mbGitRepoName", repoData.repoName);
+                    _writeGitKey(that.storage, "mbGitHashedKey", repoData.hashedKey || "");
+                    _writeGitKey(that.storage, "mbGitCurrentProjectId", repoData.projectId || "");
                     if (repoData.displayName) {
-                        that.storage.mbGitDisplayName = repoData.displayName;
+                        _writeGitKey(that.storage, "mbGitDisplayName", repoData.displayName);
                     }
                 }
             } catch (gitRestoreErr) {
@@ -854,11 +911,7 @@ class ProjectManager {
             "mbGitCurrentProjectId"
         ];
         for (const key of gitKeys) {
-            if (typeof that.storage.removeItem === "function") {
-                that.storage.removeItem(key);
-            } else {
-                delete that.storage[key];
-            }
+            _removeGitKey(that.storage, key);
         }
         if (that.gitDropdownUI && typeof that.gitDropdownUI.clearForNewProject === "function") {
             that.gitDropdownUI.clearForNewProject();
@@ -1309,7 +1362,7 @@ class ProjectManager {
     // MIDI import
     // -----------------------------------------------------------------------
 
-    _midiImportBlocks(midi) {
+    _midiImportBlocks(midi, source) {
         if (document.getElementById("import-midi")) return;
 
         const modal = document.createElement("div");
@@ -1351,8 +1404,13 @@ class ProjectManager {
         importConfirm.style.marginRight = "16px";
         importConfirm.addEventListener("click", () => {
             const maxNoteBlocks = select.value;
-            require(["activity/midi"], function () {
-                transcribeMidi(midi, maxNoteBlocks);
+            require(["activity/midi"], () => {
+                Promise.resolve(transcribeMidi(midi, maxNoteBlocks, source)).catch(error => {
+                    ErrorHandler.capture(error, { operation: "midiImport" });
+                    this.activity.errorMsg(
+                        _("Cannot load project from the file. Please check the file type.")
+                    );
+                });
             });
             document.body.removeChild(modal);
         });
@@ -1516,10 +1574,21 @@ class ProjectManager {
             }
         };
 
-        const replaceProjectFromFile = async (obj, file, errorOperation, clearCanvas) => {
+        let projectReplacementQueue = Promise.resolve();
+        const performProjectReplacementFromFile = async (
+            obj,
+            file,
+            errorOperation,
+            clearCanvas
+        ) => {
             // Checked first: the steps below replace the project that is open.
             if (!_isProjectData(obj)) {
                 throw new Error("The file does not contain a Music Blocks project.");
+            }
+            if (that.blocks.isLoading()) {
+                await new Promise((resolve, reject) => {
+                    that.blocks.runAfterLoad(resolve, reject);
+                });
             }
 
             if (that.multisampleEditor) {
@@ -1575,7 +1644,9 @@ class ProjectManager {
                 const initialization = that.planet
                     ? that.planet.initialiseNewProject(getProjectName(file), false)
                     : null;
+
                 await Promise.all([trashComplete, initialization]);
+
                 loadImportedBlocks(obj, errorOperation);
             } catch (error) {
                 that.stage.removeAllEventListeners("trashsignal");
@@ -1583,6 +1654,16 @@ class ProjectManager {
                 that.errorMsg(_("Cannot load project from the file. Please check the file type."));
                 finishLoading();
             }
+        };
+
+        const replaceProjectFromFile = (obj, file, errorOperation, clearCanvas) => {
+            const replacement = projectReplacementQueue.then(() =>
+                performProjectReplacementFromFile(obj, file, errorOperation, clearCanvas)
+            );
+
+            projectReplacementQueue = replacement.catch(() => {});
+
+            return replacement;
         };
 
         that.fileChooser.addEventListener("click", event => {
@@ -1627,8 +1708,6 @@ class ProjectManager {
                                     that.palettes.dict[name].hideMenu(true);
                                 }
 
-                                that.stage.removeAllEventListeners("trashsignal");
-
                                 if (!that.merging) {
                                     await replaceProjectFromFile(
                                         obj,
@@ -1659,7 +1738,7 @@ class ProjectManager {
                 midiReader.onload = e => {
                     try {
                         const midi = new Midi(e.target.result);
-                        pm._midiImportBlocks(midi);
+                        pm._midiImportBlocks(midi, e.target.result);
                     } catch (err) {
                         ErrorHandler.capture(err, { operation: "midiImport" });
                         if (that && typeof that.errorMsg === "function") {
@@ -1682,7 +1761,14 @@ class ProjectManager {
                         const tunebook = new ABCJS.parseOnly(abcData);
 
                         debugLog(tunebook);
-                        await Promise.all(tunebook.map(tune => that.parseABC(tune)));
+                        const playableTunes = tunebook.filter(_hasPlayableAbcNotes);
+                        if (playableTunes.length === 0) {
+                            that.errorMsg(_("Choose an ABC file containing at least one note."));
+                            finishLoading();
+                            return;
+                        }
+
+                        await Promise.all(playableTunes.map(tune => that.parseABC(tune)));
                         finishLoading();
                     } catch (e) {
                         ErrorHandler.capture(e, { operation: "abcImport" });
@@ -1840,7 +1926,7 @@ class ProjectManager {
             midiReader.onload = e => {
                 try {
                     const midi = new Midi(e.target.result);
-                    pm._midiImportBlocks(midi);
+                    pm._midiImportBlocks(midi, e.target.result);
                 } catch (err) {
                     ErrorHandler.capture(err, { operation: "midiImportBlocks" });
                     if (that && typeof that.errorMsg === "function") {
@@ -1854,6 +1940,7 @@ class ProjectManager {
             abcReader.onload = async event => {
                 that.loading = true;
                 document.body.style.cursor = "wait";
+                that.doLoadAnimation();
                 try {
                     let abcData = event.target.result;
                     abcData = abcData.replace(/\\/g, "");
@@ -1862,7 +1949,14 @@ class ProjectManager {
                     const tunebook = new ABCJS.parseOnly(abcData);
 
                     debugLog(tunebook);
-                    await Promise.all(tunebook.map(tune => that.parseABC(tune)));
+                    const playableTunes = tunebook.filter(_hasPlayableAbcNotes);
+                    if (playableTunes.length === 0) {
+                        that.errorMsg(_("Choose an ABC file containing at least one note."));
+                        finishLoading();
+                        return;
+                    }
+
+                    await Promise.all(playableTunes.map(tune => that.parseABC(tune)));
                     finishLoading();
                 } catch (e) {
                     ErrorHandler.capture(e, { operation: "abcImport" });

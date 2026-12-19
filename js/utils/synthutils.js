@@ -13,12 +13,13 @@
 /*
    global
 
-   last, Tone, getTemperament, pitchToNumber,
+   last, Tone, getTemperament, pitchToNumber, generateNoteNames,
    getNoteFromInterval, FLAT, SHARP, pitchToFrequency, getCustomNote,
    getOctaveRatio, getEffectiveOctaveRatio, isCustomTemperament, isEquallyTempered, Singer, DOUBLEFLAT, DOUBLESHARP,
    DEFAULTDRUM, getOscillatorTypes, numberToPitch, platform,
    getArticulation, stripMicrotonalPrefix,
-   DEFAULTVOICE, normalizeNoteAccidentals, parseNoteString, clampNumber, debugLog
+   DEFAULTVOICE, normalizeNoteAccidentals, parseNoteString, clampNumber, debugLog,
+   EQUIVALENTFLATS, EQUIVALENTSHARPS
 */
 
 /*
@@ -935,6 +936,12 @@ function Synth() {
     // this.tone = new Tone();
     this.tone = null;
     this.transport = transport;
+    const ownedInstruments = new Map();
+    const _trackOwnedInstrument = (turtle, instrumentName, synthNode) => {
+        if (synthNode) {
+            ownedInstruments.set(`${turtle}\0${instrumentName}`, synthNode);
+        }
+    };
 
     // Expose the audio-context unlock so the play button can call it while
     // the browser still considers the click a user gesture.
@@ -1468,6 +1475,28 @@ function Synth() {
         }
 
         const t = getTemperament(this.inTemperament);
+        // An equally tempered custom temperament is tuned up from its starting
+        // pitch, not from A4 = 440 Hz like the built-in EDOs: the naturals play
+        // from its own steps, so its sharps and flats (and Pitch in Hertz) must
+        // too, or in 19 steps from C4 each one came out 15.8 cents sharp.
+        // 12 steps are 12 EDO, and their stored names have no sharps to match.
+        if (
+            t &&
+            !t.isEDO &&
+            Number(t.pitchNumber) !== 12 &&
+            isCustomTemperament(this.inTemperament) &&
+            isEquallyTempered(this.inTemperament)
+        ) {
+            const customID = this.inTemperament;
+            const toHertz = note => {
+                if (typeof note !== "string") {
+                    return note;
+                }
+                const hertz = this.getCustomFrequency(note, customID);
+                return typeof hertz === "number" ? hertz : undefined;
+            };
+            return Array.isArray(notes) ? notes.map(toHertz) : toHertz(notes);
+        }
         if (t && (t.isEDO || isEquallyTempered(this.inTemperament))) {
             if (typeof notes === "string") {
                 const parsed = parseNoteString(notes);
@@ -1541,6 +1570,56 @@ function Synth() {
      */
     this.getCustomFrequency = (notes, customID) => {
         const _stripCents = n => (typeof n === "string" ? n.replace(/\(.*\)/, "") : n);
+        // getNote spells an equally tempered custom temperament with the
+        // EDO's own names (generateNoteNames), while each step stores the
+        // 12-EDO name nearest to it, so in 7 steps E is the step stored as
+        // E♭ and B the one stored as B♭: matching the stored names left those
+        // notes silent, and in 8 to 11 steps sent D, E, F or G to the step
+        // below. Count the steps from the starting pitch in the EDO names.
+        const __getEqualStepFrequency = (
+            thisTemperament,
+            target,
+            octave,
+            startParsed,
+            startPitchFrequency
+        ) => {
+            const steps = Number(thisTemperament && thisTemperament.pitchNumber);
+            if (
+                !Number.isInteger(steps) ||
+                steps < 1 ||
+                steps === 12 ||
+                !Number.isFinite(octave) ||
+                typeof generateNoteNames !== "function" ||
+                !isEquallyTempered(customID)
+            ) {
+                return null;
+            }
+            for (let i = 0; i < steps; i++) {
+                // A name given to a custom pitch still means that pitch.
+                if (
+                    Array.isArray(thisTemperament[i]) &&
+                    target === _stripCents(thisTemperament[i][3])
+                ) {
+                    return null;
+                }
+            }
+            const names = generateNoteNames(steps);
+            const index = names.indexOf(target);
+            const startIndex = names.indexOf(_stripCents(getCustomNote(startParsed[0])));
+            if (index === -1 || startIndex === -1) {
+                return null;
+            }
+            const distance = octave * steps + index - (startParsed[1] * steps + startIndex);
+            const step = ((distance % steps) + steps) % steps;
+            const entry = thisTemperament[step];
+            const ratio =
+                typeof getEffectiveOctaveRatio === "function"
+                    ? getEffectiveOctaveRatio(thisTemperament || customID)
+                    : getOctaveRatio();
+            return Number(
+                entry[0] * startPitchFrequency * Math.pow(ratio, (distance - step) / steps)
+            );
+        };
         const __getCustomFrequency = (oneNote, startingPitch) => {
             const parsed = parseNoteString(oneNote);
             const octave = parsed[1];
@@ -1554,26 +1633,49 @@ function Synth() {
                 "C Major"
             );
             if (typeof oneNote !== "number") {
+                const equalFrequency = __getEqualStepFrequency(
+                    getTemperament(customID),
+                    _stripCents(oneNote),
+                    octave,
+                    pitchParsed,
+                    startPitchFrequency
+                );
+                if (equalFrequency !== null) {
+                    return equalFrequency;
+                }
                 const thisTemperament = getTemperament(customID);
                 const target = _stripCents(oneNote);
-                for (const pitchNumber in thisTemperament) {
-                    if (pitchNumber !== "pitchNumber") {
-                        const n3 = thisTemperament[pitchNumber][3];
-                        const n1 = thisTemperament[pitchNumber][1];
-                        if (
-                            (isCustomTemperament(customID) && target === _stripCents(n3)) ||
-                            target === _stripCents(n1)
-                        ) {
-                            const octaveDiff = octave - thisTemperament[pitchNumber][2];
-                            const ratio =
-                                typeof getEffectiveOctaveRatio === "function"
-                                    ? getEffectiveOctaveRatio(thisTemperament || customID)
-                                    : getOctaveRatio();
-                            return Number(
-                                thisTemperament[pitchNumber][0] *
-                                    startPitchFrequency *
-                                    Math.pow(ratio, octaveDiff)
-                            );
+                // The Temperament widget names a 12-step temperament's black
+                // keys as flats, and in 12 steps a sharp is the same step as
+                // the flat above it, so F♯ from a Pitch block, a key or a
+                // transposition plays the G♭ step instead of no note at all.
+                const targets = [target];
+                if (thisTemperament && Number(thisTemperament.pitchNumber) === 12) {
+                    const enharmonic = EQUIVALENTFLATS[target] || EQUIVALENTSHARPS[target];
+                    if (enharmonic) {
+                        targets.push(enharmonic);
+                    }
+                }
+                for (const name of targets) {
+                    for (const pitchNumber in thisTemperament) {
+                        if (pitchNumber !== "pitchNumber") {
+                            const n3 = thisTemperament[pitchNumber][3];
+                            const n1 = thisTemperament[pitchNumber][1];
+                            if (
+                                (isCustomTemperament(customID) && name === _stripCents(n3)) ||
+                                name === _stripCents(n1)
+                            ) {
+                                const octaveDiff = octave - thisTemperament[pitchNumber][2];
+                                const ratio =
+                                    typeof getEffectiveOctaveRatio === "function"
+                                        ? getEffectiveOctaveRatio(thisTemperament || customID)
+                                        : getOctaveRatio();
+                                return Number(
+                                    thisTemperament[pitchNumber][0] *
+                                        startPitchFrequency *
+                                        Math.pow(ratio, octaveDiff)
+                                );
+                            }
                         }
                     }
                 }
@@ -1721,15 +1823,7 @@ function Synth() {
                 // Couldn't convert, so save what was recorded, named by its real format.
                 console.debug("Could not convert the recording to WAV:", e);
                 blob = recorded;
-                const mime = type.toLowerCase();
-                if (mime.includes("ogg")) {
-                    ext = ".ogg";
-                } else if (mime.includes("mp4")) {
-                    // Safari records mp4 (aac).
-                    ext = ".m4a";
-                } else {
-                    ext = ".webm";
-                }
+                ext = Synth.recordingExtension(type, "audio");
             }
             const url = URL.createObjectURL(blob);
             const t = text => (typeof window._ === "function" ? window._(text) : text);
@@ -2001,8 +2095,10 @@ function Synth() {
             POLYCOUNT
         ).toDestination();
         instrumentsSource["electronic synth"] = [0, "electronic synth"];
+        _trackOwnedInstrument(turtle, "electronic synth", instruments[turtle]["electronic synth"]);
         instruments[turtle]["custom"] = new Tone.PolySynth(Tone.AMSynth, POLYCOUNT).toDestination();
         instrumentsSource["custom"] = [0, "custom"];
+        _trackOwnedInstrument(turtle, "custom", instruments[turtle]["custom"]);
     };
 
     /**
@@ -2284,6 +2380,7 @@ function Synth() {
                     sourceName,
                     params
                 );
+                _trackOwnedInstrument(turtle, instrumentName, instruments[turtle][instrumentName]);
             }
         } else if (sourceName in BUILTIN_SYNTHS) {
             if (instruments[turtle] && instruments[turtle][instrumentName]) {
@@ -2298,6 +2395,7 @@ function Synth() {
                     sourceName,
                     params
                 );
+                _trackOwnedInstrument(turtle, instrumentName, instruments[turtle][instrumentName]);
             }
         } else if (sourceName in CUSTOM_SYNTHS) {
             if (instruments[turtle] && instruments[turtle][instrumentName]) {
@@ -2307,6 +2405,7 @@ function Synth() {
 
             if (!instruments[turtle][instrumentName]) {
                 instruments[turtle][instrumentName] = this._createCustomSynth(sourceName, params);
+                _trackOwnedInstrument(turtle, instrumentName, instruments[turtle][instrumentName]);
             }
 
             instrumentsSource[instrumentName] = [0, "poly"];
@@ -2323,6 +2422,7 @@ function Synth() {
                     sourceName,
                     params
                 );
+                _trackOwnedInstrument(turtle, instrumentName, instruments[turtle][instrumentName]);
             }
         } else {
             if (sourceName.length >= 4) {
@@ -2341,6 +2441,7 @@ function Synth() {
                     _sampleReady.set(player, ready);
                     instruments[turtle][sourceName] = player;
                     instrumentsSource[instrumentName] = [1, "drum"];
+                    _trackOwnedInstrument(turtle, sourceName, player);
                 } else if (sourceName === "drum") {
                     instruments[turtle][sourceName] = this._createSampleSynth(
                         turtle,
@@ -2349,6 +2450,7 @@ function Synth() {
                         null
                     ).toDestination();
                     instrumentsSource[instrumentName] = [1, "drum"];
+                    _trackOwnedInstrument(turtle, sourceName, instruments[turtle][sourceName]);
                 }
             }
         }
@@ -2433,7 +2535,16 @@ function Synth() {
         if (!replaced && (owner || multisample) && !entry?.isLive()) {
             throw new DOMException("Multisample load cancelled", "AbortError");
         }
-        this.setVolume(turtle, sourceName, last(Singer.masterVolume));
+        // Use the last volume asked for this instrument in this run, if there is one. It is
+        // kept, not used up, so two loads of the same instrument at once both get it.
+        // The master volume fallback is only applied, not remembered, so a later load still
+        // follows the master volume when nothing was asked for this instrument.
+        const requested = this._requestedVolumes[turtle];
+        if (requested && sourceName in requested) {
+            this._applyVolume(turtle, sourceName, requested[sourceName]);
+        } else {
+            this._applyVolume(turtle, sourceName, last(Singer.masterVolume));
+        }
 
         if (sourceName in instruments[turtle]) {
             const synth = instruments[turtle][sourceName];
@@ -3345,12 +3456,15 @@ function Synth() {
         )
             return;
 
-        const db = this.calculateInstrumentVolumeDb(instrumentName, volume);
-
-        let synth = instruments[turtle]["electronic synth"];
-        if (instrumentName in instruments[turtle]) {
-            synth = instruments[turtle][instrumentName];
+        // An instrument that is not loaded yet, such as a drum after Stop, gets the volume when
+        // it loads. Ramping another instrument instead would move the wrong sound.
+        if (!(instrumentName in instruments[turtle])) {
+            this.setVolume(turtle, instrumentName, volume);
+            return;
         }
+
+        const db = this.calculateInstrumentVolumeDb(instrumentName, volume);
+        const synth = instruments[turtle][instrumentName];
 
         console.debug(
             "Crescendo(decibels)",
@@ -3394,6 +3508,32 @@ function Synth() {
     this.setVolume = (turtle, instrumentName, volume) => {
         // Resolve instrumentName to internal key
         instrumentName = this.resolveInstrumentName(instrumentName);
+        // Instruments are disposed after every run and loaded again on first use, so
+        // remember the volume for loadSynth() to apply if this one is not loaded yet.
+        if (!this._requestedVolumes[turtle]) this._requestedVolumes[turtle] = {};
+        this._requestedVolumes[turtle][instrumentName] = volume;
+        this._applyVolume(turtle, instrumentName, volume);
+    };
+
+    /**
+     * Forgets every volume asked for an instrument. The master volume sets all instruments to
+     * one level, so a later load should take that level, not a volume asked for before it.
+     * @function
+     * @memberof Synth
+     */
+    this.clearRequestedVolumes = () => {
+        this._requestedVolumes = {};
+    };
+
+    /**
+     * Ramps a loaded instrument to a volume without remembering it as a requested volume.
+     * @function
+     * @memberof Synth
+     * @param {string} turtle - The name of the turtle.
+     * @param {string} instrumentName - The resolved name of the instrument.
+     * @param {number} volume - The volume level (0 to 100).
+     */
+    this._applyVolume = (turtle, instrumentName, volume) => {
         const db = this.calculateInstrumentVolumeDb(instrumentName, volume);
         if (instrumentName in instruments[turtle]) {
             const synth = instruments[turtle][instrumentName];
@@ -3875,6 +4015,7 @@ function Synth() {
      */
     this.disposeAllInstruments = () => {
         this._instrumentEpoch++;
+        this._requestedVolumes = {};
         if (this._pendingEffectNodes && this._pendingEffectNodes.size > 0) {
             for (const node of Array.from(this._pendingEffectNodes)) {
                 this._pendingEffectNodes.delete(node);
@@ -3966,10 +4107,50 @@ function Synth() {
                 delete instrumentsEffects[turtle][instrumentName];
             }
         }
+        ownedInstruments.clear();
+    };
+
+    /**
+     * Disposes only the instruments created by this Synth instance, leaving entries
+     * owned by other turtles or Synth instances intact in the shared registry.
+     *
+     * @returns {void}
+     */
+    this.disposeOwnedInstruments = () => {
+        for (const [key, ownedNode] of ownedInstruments.entries()) {
+            const sep = key.indexOf("\0");
+            const turtle = key.slice(0, sep);
+            const instrumentName = key.slice(sep + 1);
+            const current = instruments[turtle] && instruments[turtle][instrumentName];
+
+            if (current === ownedNode) {
+                if (ownedNode && typeof ownedNode.dispose === "function") {
+                    try {
+                        ownedNode.dispose();
+                    } catch (e) {
+                        console.debug("Error disposing owned instrument:", e);
+                    }
+                }
+                delete instruments[turtle][instrumentName];
+            } else if (
+                ownedNode &&
+                !ownedNode.disposed &&
+                typeof ownedNode.dispose === "function"
+            ) {
+                try {
+                    ownedNode.dispose();
+                } catch (e) {
+                    console.debug("Error disposing stale owned instrument:", e);
+                }
+            }
+        }
+        ownedInstruments.clear();
     };
 
     this._instrumentEpoch = 0;
     this._pendingEffectNodes = new Set();
+    // The last volume asked for each instrument in this run, by turtle and instrument name
+    this._requestedVolumes = {};
     this.tone = null;
     this.noteFrequencies = {};
     this.startingPitch = "C4";
@@ -3996,6 +4177,28 @@ function Synth() {
 
     return this;
 }
+
+// Audio-only MP4 and Ogg downloads use different suffixes from video recordings.
+Synth.recordingExtension = (type, kind) => {
+    const container = type.split(";")[0].trim().toLowerCase();
+    if (kind === "audio") {
+        if (container.endsWith("/mp4")) return ".m4a";
+        if (container.endsWith("/ogg")) return ".ogg";
+        return ".webm";
+    }
+    switch (container) {
+        case "video/mp4":
+            return ".mp4";
+        case "video/ogg":
+            return ".ogv";
+        case "video/webm":
+            return ".webm";
+        case "video/x-matroska":
+            return ".mkv";
+        default:
+            return "";
+    }
+};
 
 Synth.calculateInstrumentVolumeDb = calculateInstrumentVolumeDb;
 Synth.getCalibratedVolumeDb = calculateInstrumentVolumeDb;

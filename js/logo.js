@@ -79,6 +79,41 @@ const _performanceRequestedInURL = () => {
  * sharply with more tied pieces, so the limit is kept low.
  */
 const MAX_NOTATION_BARLINES = 1000;
+const LOOP_BLOCK_NAMES = ["forever", "repeat", "while", "until"];
+
+/**
+ * How far apart two lengths in notation can be and still count as equal, so
+ * float error doesn't move a barline split.
+ */
+const NOTATION_TOLERANCE = 1e-9;
+
+/**
+ * Splits a length that no single note can show, such as 5/8, into the notes that are tied
+ * together to write it, longest first: 1/2 and 1/8. Lengths that are one note, dotted or not,
+ * and lengths that aren't made of 128th notes, such as triplets, are returned whole.
+ * @param {number} time - the length in whole notes
+ * @returns {number[]} lengths that add up to `time`
+ */
+const tiedNoteLengths = time => {
+    let left = Math.round(time * 128);
+    // A breve with two dots, 448 of them, is the longest note there is.
+    if (left > 448 || Math.abs(time * 128 - left) > 1e-6) return [time];
+
+    const lengths = [];
+    while (left > 0) {
+        let longest = 0;
+        for (let plain = 256; plain >= 1; plain /= 2) {
+            for (const length of [plain, plain * 1.5, plain * 1.75]) {
+                if (Number.isInteger(length) && length <= left) {
+                    longest = Math.max(longest, length);
+                }
+            }
+        }
+        lengths.push(longest / 128);
+        left -= longest;
+    }
+    return lengths.length > 1 ? lengths : [time];
+};
 
 /**
  * @class
@@ -265,6 +300,8 @@ class Logo {
         this.boxes = {};
         this.actions = {};
         this.returns = {};
+        // Set by the Return block, read by runCalculation
+        this.returned = {};
         this.turtleHeaps = {};
         this.turtleDicts = {};
 
@@ -1109,6 +1146,20 @@ class Logo {
         return `_${cleanPrefix}_${blkPart}_${_nextListenerId}`;
     }
 
+    static dispatchClampSignals(signals, stage) {
+        // Recursive Duplicate calls share an end block. Each visit ends one call.
+        let finishedDuplicate = false;
+        while (signals.length > 0) {
+            const signal = signals[signals.length - 1];
+            if (typeof signal === "string" && signal.startsWith("_duplicate_")) {
+                if (finishedDuplicate) break;
+                finishedDuplicate = true;
+            }
+            signals.pop();
+            if (signal !== null && signal !== undefined) stage.dispatchEvent(signal);
+        }
+    }
+
     /**
      * Instance wrapper for {@link Logo.constructListenerName}.
      *
@@ -1217,24 +1268,43 @@ class Logo {
      */
     runCalculation(turtle, blk, actionArgs) {
         const tur = this.turtles.ithTurtle(turtle);
-        const { actionBoundaries, butNotThese } = tur;
+        const { actionBoundaries, butNotThese, loopFrames } = tur;
 
         tur.actionBoundaries = [];
+        tur.loopFrames = [];
         tur.butNotThese = {};
         for (const b in tur.endOfClampSignals) {
             tur.butNotThese[b] = tur.endOfClampSignals[b].map((_, i) => i);
         }
 
+        // A Return in an action run with Do leaves its value on the stack, so
+        // the stack alone can't tell whether this action reached a Return.
+        // The action may also pop an old value with returnValue before it
+        // returns, so the net stack length can't tell either.
+        const returns = this.returns[turtle];
+        const returnsLength = returns.length;
+        const returnedBefore = this.returned[turtle];
+        let returned;
+
+        this.returned[turtle] = false;
         tur.calculating++;
         try {
             this.runFromBlockNow(this, turtle, blk, true, actionArgs, tur.queue.length);
         } finally {
+            returned = this.returned[turtle] === true;
+            this.returned[turtle] = returnedBefore;
             tur.calculating--;
             tur.actionBoundaries = actionBoundaries;
+            tur.loopFrames = loopFrames;
             tur.butNotThese = butNotThese;
         }
 
-        return this.returns[turtle].pop();
+        const value = returned ? returns.pop() : undefined;
+        // Drop any extra values pushed during the run.
+        if (returns.length > returnsLength) {
+            returns.length = returnsLength;
+        }
+        return value;
     }
 
     /**
@@ -1418,6 +1488,9 @@ class Logo {
      * barlines is written whole instead.  Recursion stops when
      * `split` is false, which all recursive calls pass explicitly.
      *
+     * A length that no single note can show, such as 5/8, is then written as
+     * tied notes (see tiedNoteLengths).
+     *
      * @param {string[]} note - Pitch names (e.g. `["G4"]`), or `["R"]` for a
      *     rest.
      * @param {number} duration - Reciprocal note duration (e.g. 4 for a
@@ -1426,10 +1499,12 @@ class Logo {
      * @param {boolean} insideChord - Whether this note is part of a chord.
      * @param {string[]} drum - Drum patch names (may be empty).
      * @param {boolean} [split=true] - Allow measure-boundary splitting. Pass
-     *     `false` to write the note directly without further splitting.
+     *     `false` for a note that has already been cut at the barlines.
+     * @param {boolean} [continues=false] - true for the parts of a note before its
+     *     last, as only the last, where the note ends, carries its staccato.
      * @returns {void}
      */
-    updateNotation(note, duration, turtle, insideChord, drum, split) {
+    updateNotation(note, duration, turtle, insideChord, drum, split, continues = false) {
         // Note: At this point, the note of duration "duration" has
         // already been added to notesPlayed
 
@@ -1438,6 +1513,9 @@ class Logo {
         if (split == undefined) split = true;
 
         const tur = this.turtles.ithTurtle(turtle);
+        const isRest = note[0] === "R";
+        // Rests aren't tied, so a drum without a pitch is only struck on the first part.
+        const drumOfPart = i => (i > 0 && isRest ? [] : drum);
 
         // Check to see if this note straddles a measure boundary
         const durationTime = 1 / duration;
@@ -1449,11 +1527,14 @@ class Logo {
         // measureDuration: the total duration of one full measure.
         const measureDuration = tur.singer.beatsPerMeasure / tur.singer.noteValuePerBeat;
 
-        // The tolerance keeps float error from pushing a note at the limit over it.
+        // The tolerances keep float error from pushing a note at either limit over
+        // it: a note that ends on the barline, such as the last of six 1/6 notes in
+        // 4/4, can come out a few 1e-17 longer than the time left in the measure.
         if (
             split &&
-            durationTime > timeLeftInMeasure &&
-            (durationTime - timeLeftInMeasure) / measureDuration - MAX_NOTATION_BARLINES <= 1e-9
+            durationTime - timeLeftInMeasure > NOTATION_TOLERANCE &&
+            (durationTime - timeLeftInMeasure) / measureDuration - MAX_NOTATION_BARLINES <=
+                NOTATION_TOLERANCE
         ) {
             // Cut the note at every barline it crosses: the portion that fits in
             // the current measure, one full measure for each measure it spans,
@@ -1461,7 +1542,7 @@ class Logo {
             const pieces = [timeLeftInMeasure];
             let overflowTime = durationTime - timeLeftInMeasure;
             // The tolerance keeps float error from adding a near-empty measure.
-            while (overflowTime - measureDuration > 1e-9) {
+            while (overflowTime - measureDuration > NOTATION_TOLERANCE) {
                 pieces.push(measureDuration);
                 overflowTime -= measureDuration;
             }
@@ -1472,17 +1553,45 @@ class Logo {
                 .filter(obj => obj[0] > 0);
 
             fractions.forEach((obj, i) => {
-                if (i > 0 && note[0] !== "R") {
+                if (i > 0 && !isRest) {
                     // Don't tie rests
                     this.notation.notationInsertTie(turtle);
-                    this.notation.notationDrumStaging[turtle].push("tie");
+                    this.notation.notationInsertDrumTie(turtle);
                 }
-                this.updateNotation(note, obj[1] / obj[0], turtle, insideChord, drum, false);
+                this.updateNotation(
+                    note,
+                    obj[1] / obj[0],
+                    turtle,
+                    insideChord,
+                    drumOfPart(i),
+                    false,
+                    i < fractions.length - 1
+                );
             });
-        } else {
-            // .. otherwise proceed as normal
-            this.notation.doUpdateNotation(...arguments);
+            return;
         }
+
+        const lengths = tiedNoteLengths(durationTime);
+        if (lengths.length === 1) {
+            // .. otherwise proceed as normal
+            this.notation.doUpdateNotation(note, duration, turtle, insideChord, drum, continues);
+            return;
+        }
+
+        lengths.forEach((length, i) => {
+            if (i > 0 && !isRest) {
+                this.notation.notationInsertTie(turtle);
+                this.notation.notationInsertDrumTie(turtle);
+            }
+            this.notation.doUpdateNotation(
+                note,
+                1 / length,
+                turtle,
+                insideChord,
+                drumOfPart(i),
+                continues || i < lengths.length - 1
+            );
+        });
     }
 
     /**
@@ -1559,59 +1668,211 @@ class Logo {
     }
 
     /**
+     * Checks whether a queue entry represents a loop block's post-loop outflow
+     * continuation rather than an iteration of the loop body.
+     *
+     * @private
+     * @param {Object} entry - Queue entry.
+     * @returns {boolean} True when the entry is the parent loop's outflow continuation.
+     */
+    _isLoopOutflowEntry(entry) {
+        if (
+            !entry ||
+            entry.count !== 1 ||
+            entry.parentBlk === null ||
+            entry.parentBlk === undefined ||
+            !this.blockList
+        ) {
+            return false;
+        }
+
+        const parentBlock = this.blockList[entry.parentBlk];
+        if (!parentBlock || !LOOP_BLOCK_NAMES.includes(parentBlock.name)) {
+            return false;
+        }
+
+        const connections = parentBlock.connections;
+        // Only treat the trailing connection as the outflow when the block's
+        // connection list includes its outflow slot (forever has 3, repeat/while/until have 4).
+        const minConnections = parentBlock.name === "forever" ? 3 : 4;
+        if (!Array.isArray(connections) || connections.length < minConnections) {
+            return false;
+        }
+
+        const outflowBlk = connections[connections.length - 1];
+        return outflowBlk !== null && outflowBlk !== undefined && entry.blk === outflowBlk;
+    }
+
+    /**
      * Breaks a loop.
      *
      * @param turtle - Turtle object
      * @returns {void}
      */
     doBreak(turtle) {
-        // Look for a parent loopBlock in queue and set its count to 1
+        if (!turtle || !Array.isArray(turtle.queue)) {
+            return;
+        }
+
+        // Discard malformed (null/non-object) queue entries so resuming execution
+        // cannot dereference null or pop a placeholder instead of a flow.
+        for (let i = turtle.queue.length - 1; i > -1; i--) {
+            const entry = turtle.queue[i];
+            if (!entry || typeof entry !== "object") {
+                turtle.queue.splice(i, 1);
+            }
+        }
+
+        // Look for the active enclosing loop via runtime loopFrames first (needed when
+        // count === 1 popped the loop body entry before break ran), falling back to a queue scan.
         let parentLoopBlock = null;
         let loopBlkIdx = -1;
+        let cut = -1;
 
-        const queueLength = turtle.queue.length;
-        for (let i = queueLength - 1; i > -1; i--) {
-            if (
-                ["forever", "repeat", "while", "until"].includes(
-                    this.blockList[turtle.queue[i].blk].name
-                )
-            ) {
-                // while or until
-                loopBlkIdx = turtle.queue[i].blk;
-                parentLoopBlock = this.blockList[loopBlkIdx];
-                // Flush the parent from the queue
-                turtle.queue.splice(i, 1);
-                break;
-            } else if (
-                ["forever", "repeat", "while", "until"].includes(
-                    this.blockList[turtle.queue[i].parentBlk].name
-                )
-            ) {
-                // repeat or forever
-                loopBlkIdx = turtle.queue[i].parentBlk;
-                parentLoopBlock = this.blockList[loopBlkIdx];
-                // Flush the parent from the queue
-                turtle.queue.splice(i, 1);
-                break;
+        const loopFrames = Array.isArray(turtle.loopFrames) ? turtle.loopFrames : null;
+        const frame = loopFrames && loopFrames.length > 0 ? loopFrames.pop() : null;
+
+        if (frame) {
+            loopBlkIdx = frame.blk;
+            parentLoopBlock =
+                loopBlkIdx !== null &&
+                loopBlkIdx !== undefined &&
+                this.blockList &&
+                this.blockList[loopBlkIdx] !== undefined &&
+                this.blockList[loopBlkIdx] !== null
+                    ? this.blockList[loopBlkIdx]
+                    : null;
+            const selfIdx = frame.selfEntry ? turtle.queue.indexOf(frame.selfEntry) : -1;
+            const bodyIdx = frame.bodyEntry ? turtle.queue.indexOf(frame.bodyEntry) : -1;
+            if (selfIdx > -1) {
+                cut = selfIdx;
+            } else if (bodyIdx > -1) {
+                cut = bodyIdx;
+            } else {
+                cut = Math.max(0, frame.floor);
+            }
+        } else {
+            const queueLength = turtle.queue.length;
+            for (let i = queueLength - 1; i > -1; i--) {
+                const queueEntry = turtle.queue[i];
+
+                const blkName =
+                    queueEntry.blk !== null &&
+                    queueEntry.blk !== undefined &&
+                    this.blockList &&
+                    this.blockList[queueEntry.blk] !== undefined &&
+                    this.blockList[queueEntry.blk] !== null
+                        ? this.blockList[queueEntry.blk].name
+                        : null;
+                const parentBlkName =
+                    queueEntry.parentBlk !== null &&
+                    queueEntry.parentBlk !== undefined &&
+                    this.blockList &&
+                    this.blockList[queueEntry.parentBlk] !== undefined &&
+                    this.blockList[queueEntry.parentBlk] !== null
+                        ? this.blockList[queueEntry.parentBlk].name
+                        : null;
+
+                if (LOOP_BLOCK_NAMES.includes(blkName)) {
+                    // while or until
+                    loopBlkIdx = queueEntry.blk;
+                    parentLoopBlock = this.blockList[loopBlkIdx];
+                } else if (
+                    LOOP_BLOCK_NAMES.includes(parentBlkName) &&
+                    !this._isLoopOutflowEntry(queueEntry)
+                ) {
+                    // repeat or forever (ignore the post-loop continuation whose parentBlk is the loop)
+                    loopBlkIdx = queueEntry.parentBlk;
+                    parentLoopBlock = this.blockList[loopBlkIdx];
+                }
+
+                if (parentLoopBlock) {
+                    cut = i;
+                    break;
+                }
             }
         }
 
         // eslint-disable-next-line eqeqeq
         if (parentLoopBlock == null) {
-            // Flush the child flow
-            turtle.queue.pop();
+            // Flush the child flow unless the top entry is a loop's post-loop continuation.
+            if (turtle.queue.length > 0) {
+                const tail = turtle.queue[turtle.queue.length - 1];
+                if (!this._isLoopOutflowEntry(tail)) {
+                    const popped = turtle.queue.pop();
+                    if (typeof Queue !== "undefined" && typeof Queue.recycle === "function") {
+                        Queue.recycle(popped);
+                    }
+                }
+            }
             return;
+        }
+
+        // Flush the loop entry and any downstream blocks in this loop to stop immediately.
+        while (turtle.queue.length > cut) {
+            const popped = turtle.queue.pop();
+            if (
+                popped &&
+                popped.blk !== null &&
+                popped.blk !== undefined &&
+                turtle.endOfClampSignals &&
+                Array.isArray(turtle.endOfClampSignals[popped.blk])
+            ) {
+                while (turtle.endOfClampSignals[popped.blk].length > 0) {
+                    const signal = turtle.endOfClampSignals[popped.blk].pop();
+                    if (signal !== null && signal !== undefined && this.stage) {
+                        this.stage.dispatchEvent(signal);
+                    }
+                }
+            }
+            if (typeof Queue !== "undefined" && typeof Queue.recycle === "function") {
+                Queue.recycle(popped);
+            }
+        }
+
+        // Drop action boundaries introduced inside the discarded loop body while preserving
+        // any enclosing action boundary.
+        if (Array.isArray(turtle.actionBoundaries)) {
+            if (frame && typeof frame.actionBoundaryDepth === "number") {
+                turtle.actionBoundaries.length = Math.min(
+                    turtle.actionBoundaries.length,
+                    frame.actionBoundaryDepth
+                );
+            } else {
+                while (
+                    turtle.actionBoundaries.length > 0 &&
+                    this.deps.utils.last(turtle.actionBoundaries) > cut
+                ) {
+                    turtle.actionBoundaries.pop();
+                }
+            }
+        }
+
+        if (Array.isArray(turtle.parentFlowQueue)) {
+            const pIdx = turtle.parentFlowQueue.lastIndexOf(loopBlkIdx);
+            if (pIdx !== -1) {
+                turtle.parentFlowQueue.splice(pIdx);
+            }
+        }
+        if (Array.isArray(turtle.unhighlightQueue) && loopBlkIdx !== -1) {
+            turtle.unhighlightQueue.push(loopBlkIdx);
         }
 
         // For while and until, we need to add any childflow from the parent to the queue
         if (parentLoopBlock.name === "while" || parentLoopBlock.name === "until") {
-            const childFlow = this.deps.utils.last(parentLoopBlock.connections);
+            const connections = parentLoopBlock.connections;
+            const childFlow =
+                Array.isArray(connections) && connections.length > 0
+                    ? this.deps.utils.last(connections)
+                    : null;
             // eslint-disable-next-line eqeqeq
             if (childFlow != null) {
                 const queueBlock = new Queue(childFlow, 1, loopBlkIdx);
                 // We need to keep track of the parent block to the child flow so we can
-                // unlightlight the parent block after the child flow completes
-                turtle.parentFlowQueue.push(loopBlkIdx);
+                // unhighlight the parent block after the child flow completes
+                if (Array.isArray(turtle.parentFlowQueue)) {
+                    turtle.parentFlowQueue.push(loopBlkIdx);
+                }
                 turtle.queue.push(queueBlock);
             }
         }
@@ -1629,6 +1890,7 @@ class Logo {
 
         tur.queue = [];
         tur.parentFlowQueue = [];
+        tur.loopFrames = [];
         tur.unhighlightQueue = [];
         tur.parameterQueue = [];
         tur.actionBoundaries = [];
@@ -1703,6 +1965,7 @@ class Logo {
         this.switchCases[turtle] = {};
         this.switchBlocks[turtle] = [];
         this.returns[turtle] = [];
+        this.returned[turtle] = false;
 
         this.notation.notationStaging[turtle] = [];
         this.notation.notationDrumStaging[turtle] = [];
@@ -1925,6 +2188,13 @@ class Logo {
         this.stepQueue = {};
         for (const turtle of this.turtles.turtleList) {
             turtle.unhighlightQueue = [];
+            if (turtle.painter) {
+                turtle.painter.wrap =
+                    Array.isArray(turtle.painter._wrapStack) && turtle.painter._wrapStack.length > 0
+                        ? turtle.painter._wrapStack[0]
+                        : null;
+                turtle.painter._wrapStack = [];
+            }
             if (turtle.singer) {
                 turtle.singer._unhighlightTimers = {};
                 turtle.singer.tie = false;
@@ -2436,6 +2706,7 @@ class Logo {
 
         for (const turtle of this.turtles.turtleList) {
             turtle.parentFlowQueue = [];
+            turtle.loopFrames = [];
             turtle.unhighlightQueue = [];
             turtle.parameterQueue = [];
             turtle.actionBoundaries = [];
@@ -2491,6 +2762,7 @@ class Logo {
 
             tur.queue = [];
             tur.parentFlowQueue = [];
+            tur.loopFrames = [];
             tur.unhighlightQueue = [];
             tur.parameterQueue = [];
             tur.actionBoundaries = [];
@@ -2520,6 +2792,7 @@ class Logo {
 
                     tur.queue = [];
                     tur.parentFlowQueue = [];
+                    tur.loopFrames = [];
                     tur.unhighlightQueue = [];
                     tur.parameterQueue = [];
                     tur.actionBoundaries = [];
@@ -2574,6 +2847,7 @@ class Logo {
 
                             tur.queue = [];
                             tur.parentFlowQueue = [];
+                            tur.loopFrames = [];
                             tur.unhighlightQueue = [];
                             tur.parameterQueue = [];
                             tur.actionBoundaries = [];
@@ -3074,6 +3348,15 @@ class Logo {
                                 }
                                 Queue.recycle(popped);
                             }
+                            if (Array.isArray(tur.loopFrames)) {
+                                while (
+                                    tur.loopFrames.length > 0 &&
+                                    tur.loopFrames[tur.loopFrames.length - 1].floor >
+                                        tur.queue.length
+                                ) {
+                                    tur.loopFrames.pop();
+                                }
+                            }
                         } else {
                             if (profilingEnabled) {
                                 Logo._recordBlockTiming(logo, blk, profilingStart);
@@ -3150,13 +3433,7 @@ class Logo {
             // Is the block in a queued clamp?
             if (blk !== logo._ignoringBlock) {
                 if (blk in tur.endOfClampSignals) {
-                    while (tur.endOfClampSignals[blk].length > 0) {
-                        const signal = tur.endOfClampSignals[blk].pop();
-                        // eslint-disable-next-line eqeqeq
-                        if (signal != null) {
-                            logo.stage.dispatchEvent(signal);
-                        }
-                    }
+                    Logo.dispatchClampSignals(tur.endOfClampSignals[blk], logo.stage);
                 }
             }
 
@@ -3186,6 +3463,28 @@ class Logo {
                         tur.actionBoundaries.push(tur.queue.length);
                     }
                     tur.queue.push(queueBlock);
+                    if (LOOP_BLOCK_NAMES.includes(blockName)) {
+                        if (!Array.isArray(tur.loopFrames)) {
+                            tur.loopFrames = [];
+                        }
+                        const selfEntry =
+                            (blockName === "while" || blockName === "until") &&
+                            tur.queue.length > 1 &&
+                            tur.queue[tur.queue.length - 2] &&
+                            tur.queue[tur.queue.length - 2].blk === blk
+                                ? tur.queue[tur.queue.length - 2]
+                                : null;
+                        tur.loopFrames.push({
+                            blk,
+                            floor: tur.queue.length - 1,
+                            bodyEntry: queueBlock,
+                            selfEntry,
+                            ownerQueueStart: queueStart,
+                            actionBoundaryDepth: Array.isArray(tur.actionBoundaries)
+                                ? tur.actionBoundaries.length
+                                : 0
+                        });
+                    }
                 }
             }
 
@@ -3193,7 +3492,9 @@ class Logo {
             let parentBlk = null;
             let passArg = null;
 
-            if (
+            // Nested Do calls that end together leave several boundaries at the
+            // same depth, so drop every boundary that has finished.
+            while (
                 tur.actionBoundaries &&
                 tur.actionBoundaries.length > 0 &&
                 tur.queue.length <= logo.deps.utils.last(tur.actionBoundaries)
@@ -3214,6 +3515,22 @@ class Logo {
                     Queue.recycle(lastQueue);
                 } else {
                     lastQueue.count--;
+                }
+            }
+
+            if (Array.isArray(tur.loopFrames)) {
+                while (tur.loopFrames.length > 0) {
+                    const topFrame = tur.loopFrames[tur.loopFrames.length - 1];
+                    if (
+                        tur.queue.length < topFrame.floor ||
+                        (nextBlock === null &&
+                            topFrame.ownerQueueStart === queueStart &&
+                            tur.queue.length <= queueStart)
+                    ) {
+                        tur.loopFrames.pop();
+                    } else {
+                        break;
+                    }
                 }
             }
 
